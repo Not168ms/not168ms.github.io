@@ -35,7 +35,8 @@ export async function POST(request) {
 
     // Si el registro manual se hace como PAGADO, enviamos el mail
     if (nuevaCompra.estadoPago === 'PAGADO') {
-      await enviarEmailConfirmacion(nuevaCompra, evento);
+      const emailEnviado = await enviarEmailConfirmacion(nuevaCompra, evento);
+      console.log(`[Registro manual] Email de confirmación ${emailEnviado ? 'enviado' : 'FALLÓ'} a ${nuevaCompra.email}`);
     }
 
     return NextResponse.json(nuevaCompra);

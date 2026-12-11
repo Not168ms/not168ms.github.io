@@ -2,7 +2,7 @@
 import { useState, useEffect, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
-import { Html5QrcodeScanner } from 'html5-qrcode';
+import { Html5Qrcode } from 'html5-qrcode';
 import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid,
   Tooltip, ResponsiveContainer, PieChart, Pie, Cell
@@ -23,6 +23,7 @@ export default function AdminClient({ comprasIniciales, total, cupoMaximo, descu
   const [showScanner, setShowScanner] = useState(false);
   const [scannedUser, setScannedUser] = useState(null);
   const [scanning, setScanning] = useState(false);
+  const [cameraError, setCameraError] = useState(null);
   const [filtro, setFiltro] = useState('TODOS');
   const [form, setForm] = useState({
     nombre: '', cedula: '', email: '', telefono: '',
@@ -37,6 +38,7 @@ export default function AdminClient({ comprasIniciales, total, cupoMaximo, descu
   const [eliminandoDescuento, setEliminandoDescuento] = useState(null);
   const router = useRouter();
   const scannerRef = useRef(null);
+  const html5QrcodeRef = useRef(null);
 
   useEffect(() => {
     const pagados = compras.filter(c => c.estadoPago === 'PAGADO').length;
@@ -45,30 +47,57 @@ export default function AdminClient({ comprasIniciales, total, cupoMaximo, descu
     setQrScannedCount(escaneados);
   }, [compras]);
 
+  const startScanner = async () => {
+    setCameraError(null);
+    try {
+      const html5Qrcode = new Html5Qrcode('reader');
+      html5QrcodeRef.current = html5Qrcode;
+
+      // Solicitar cámara trasera por defecto (environment)
+      const cameras = await Html5Qrcode.getCameras();
+      const backCamera = cameras.find(c => c.label.toLowerCase().includes('back') || c.label.toLowerCase().includes('trasera') || c.label.toLowerCase().includes('rear')) || cameras[0];
+
+      await html5Qrcode.start(
+        backCamera?.id || { facingMode: 'environment' },
+        {
+          fps: 10,
+          qrbox: { width: 250, height: 250 },
+          aspectRatio: 1.0
+        },
+        onScanSuccess,
+        onScanError
+      );
+      setScanning(true);
+    } catch (err) {
+      console.error('Error starting scanner:', err);
+      setCameraError('No se pudo acceder a la cámara. Verificá que diste permisos y probá recargar la página.');
+      setShowScanner(false);
+    }
+  };
+
+  const stopScanner = async () => {
+    if (html5QrcodeRef.current) {
+      try {
+        await html5QrcodeRef.current.stop();
+      } catch (e) {}
+      html5QrcodeRef.current = null;
+    }
+    setScanning(false);
+  };
+
   useEffect(() => {
     if (showScanner && !scanning) {
-      const scanner = new Html5QrcodeScanner('reader', {
-        fps: 10,
-        qrbox: { width: 250, height: 250 },
-      });
-
-      scanner.render(onScanSuccess, onScanError);
-      setScanning(true);
-      scannerRef.current = scanner;
+      startScanner();
     }
-
     return () => {
-      if (scannerRef.current) {
-        scannerRef.current.clear().catch(() => {});
-      }
+      stopScanner();
     };
   }, [showScanner]);
 
   async function onScanSuccess(decodedText) {
-    if (scannerRef.current) {
-      try { await scannerRef.current.clear(); } catch {}
-      setScanning(false);
-    }
+    // Detener el escáner inmediatamente al detectar un código
+    await stopScanner();
+    setShowScanner(false);
 
     try {
       const res = await fetch(`/api/admin/verificar?id=${decodedText}`);
@@ -87,25 +116,21 @@ export default function AdminClient({ comprasIniciales, total, cupoMaximo, descu
         }
       } else {
         alert('Código inválido o participante no encontrado');
-        setShowScanner(false);
       }
     } catch (err) {
       alert('Error al verificar código');
-      setShowScanner(false);
     }
   }
 
   function onScanError(err) {
-    // Errores de escaneo (silenciosos)
+    // Errores de escaneo (silenciosos - son normales mientras no detecta)
   }
 
   const closeScanner = () => {
-    if (scannerRef.current) {
-      scannerRef.current.clear().catch(() => {});
-    }
+    stopScanner();
     setShowScanner(false);
-    setScanning(false);
     setScannedUser(null);
+    setCameraError(null);
   };
 
   const handleManualAdd = async (e) => {
@@ -540,18 +565,52 @@ export default function AdminClient({ comprasIniciales, total, cupoMaximo, descu
               </div>
             )}
 
-            {/* Scanner modal */}
+            {/* Scanner modal - Solo cámara, sin opción de archivo */}
             {showScanner && (
               <div className="fixed inset-0 bg-slate-900/70 backdrop-blur-sm flex items-center justify-center p-4 z-50">
                 <div className="bg-white p-6 sm:p-8 rounded-2xl max-w-md w-full shadow-2xl text-center">
                   <div className="flex justify-between items-center mb-4">
-                    <h2 className="text-xl font-extrabold text-slate-900">Escanear código QR</h2>
-                    <button onClick={closeScanner} className="text-slate-400 hover:text-slate-600 text-2xl leading-none">×</button>
+                    <h2 className="text-xl font-extrabold text-slate-900">📷 Escanear código QR</h2>
+                    <button onClick={closeScanner} className="text-slate-400 hover:text-slate-600 text-2xl leading-none w-8 h-8 flex items-center justify-center rounded-full hover:bg-slate-100">×</button>
                   </div>
-                  <p className="text-sm text-slate-500 mb-4">Apunta la cámara al código QR del participante</p>
-                  <div id="reader" className="bg-slate-100 rounded-xl overflow-hidden aspect-square" style={{ width: '100%' }}></div>
-                  <p className="text-xs text-slate-400 mt-3">El escáner se cerrará automáticamente al detectar un código</p>
-                  <p className="text-xs text-sky-600 mt-2 font-medium">Escaneados en esta sesión: {qrScannedCount}</p>
+
+                  {/* Instrucciones visuales claras */}
+                  <div className="bg-blue-50 border border-blue-100 rounded-xl p-4 mb-5">
+                    <div className="flex items-center gap-2 text-blue-800 mb-2">
+                      <span className="text-lg">📱</span>
+                      <span className="font-bold text-sm">Cómo escanear:</span>
+                    </div>
+                    <ul className="text-sm text-blue-700 text-left space-y-1">
+                      <li>• Apuntá la cámara al código QR del participante</li>
+                      <li>• Mantené el celular estable</li>
+                      <li>• El escáner se cierra solo al detectar el código</li>
+                    </ul>
+                  </div>
+
+                  {/* Área de la cámara */}
+                  <div className="relative mb-4">
+                    <div id="reader" className="bg-slate-100 rounded-xl overflow-hidden aspect-square" style={{ width: '100%' }}></div>
+                    {cameraError && (
+                      <div className="absolute inset-0 bg-red-50 border border-red-200 rounded-xl flex items-center justify-center p-4 m-2">
+                        <div className="text-center text-red-700">
+                          <p className="font-bold mb-1">⚠️ No se pudo acceder a la cámara</p>
+                          <p className="text-sm">{cameraError}</p>
+                          <button onClick={closeScanner} className="mt-3 text-red-600 underline text-sm">Cerrar</button>
+                        </div>
+                      </div>
+                    )}
+                    {!cameraError && !scanning && (
+                      <div className="absolute inset-0 bg-slate-100/80 rounded-xl flex items-center justify-center">
+                        <div className="text-center text-slate-500 p-4">
+                          <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-sky-500 mx-auto mb-2"></div>
+                          <p className="text-sm">Iniciando cámara...</p>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  <p className="text-xs text-slate-400">El escáner se cerrará automáticamente al detectar un código válido</p>
+                  <p className="text-xs text-sky-600 mt-1 font-medium">Escaneados en esta sesión: {qrScannedCount}</p>
                 </div>
               </div>
             )}
