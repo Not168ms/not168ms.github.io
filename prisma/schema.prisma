@@ -1,0 +1,58 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Evento {
+  id         String   @id @default(uuid())
+  nombre     String
+  fecha      DateTime
+  horario    String
+  lugar      String
+  distancia  String
+  precio     Float
+  cupoMaximo Int      @default(200)
+  ong        String
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+  compras    Compra[]
+}
+
+model Compra {
+  id                         String    @id @default(uuid())
+  eventoId                   String?
+  nombre                     String
+  cedula                     String
+  email                      String
+  telefono                   String
+  codigoPais                 String    @default("+598")
+  sociedadMedica             String
+  contactoEmergencia         String
+  contactoEmergenciaTelefono String
+  codigoPaisEmergencia       String    @default("+598")
+  carnetFile                 String?
+  estadoPago                 String    @default("PENDIENTE")
+  metodoPago                 String    @default("MANUAL")
+  mercadoPagoId              String?
+  fechaCompra                DateTime  @default(now())
+  updatedAt                  DateTime  @updatedAt
+  qrEscaneado                Boolean   @default(false)
+  fechaEscaneo               DateTime?
+  codigoDescuentoUsado       String?
+  evento                     Evento?   @relation(fields: [eventoId], references: [id])
+}
+
+model Descuento {
+  id         String   @id @default(uuid())
+  codigo     String   @unique
+  porcentaje Int
+  activo     Boolean  @default(true)
+  usos       Int      @default(0)
+  maxUsos    Int?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+}

@@ -1,0 +1,3 @@
+Coloca aquí tus imágenes del evento:
+- evento-desktop.png → versión horizontal para computadora (PNG)
+- evento-movil.jpg → versión vertical para móvil (JPG)
