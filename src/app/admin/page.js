@@ -2,6 +2,8 @@ import prisma from '@/lib/prisma';
 import Link from 'next/link';
 import AdminClient from './AdminClient';
 
+export const dynamic = 'force-dynamic';
+
 export default async function AdminPage({ searchParams }) {
   const user = searchParams.user;
   const pass = searchParams.pass;
