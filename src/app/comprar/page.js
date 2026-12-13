@@ -3,6 +3,44 @@ import { useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 
+function leerArchivoComoDataURL(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => resolve(reader.result);
+    reader.onerror = () => reject(new Error('No se pudo leer el archivo'));
+    reader.readAsDataURL(file);
+  });
+}
+
+// Comprime imágenes en el navegador para que el envío no supere el límite de Vercel (4.5MB)
+function comprimirImagen(dataUrl) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const MAX_DIM = 1600;
+      let { width, height } = img;
+      if (width > MAX_DIM || height > MAX_DIM) {
+        const scale = MAX_DIM / Math.max(width, height);
+        width = Math.round(width * scale);
+        height = Math.round(height * scale);
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      canvas.getContext('2d').drawImage(img, 0, 0, width, height);
+      resolve(canvas.toDataURL('image/jpeg', 0.8));
+    };
+    img.onerror = () => resolve(dataUrl); // si falla la compresión, mandar el original
+    img.src = dataUrl;
+  });
+}
+
+async function prepararCarnetBase64(file) {
+  const dataUrl = await leerArchivoComoDataURL(file);
+  if (file.type === 'application/pdf') return dataUrl; // PDFs no se comprimen
+  return comprimirImagen(dataUrl);
+}
+
 export default function ComprarPage() {
   const [step, setStep] = useState(1);
   const [formData, setFormData] = useState({
@@ -20,7 +58,7 @@ export default function ComprarPage() {
   const [accepted, setAccepted] = useState({ reglamento: false, terminosPago: false });
 const [carnetFile, setCarnetFile] = useState(null);
 const [carnetError, setCarnetError] = useState('');
-  const [acordeonPago, setAcordeonPago] = useState('tarjetas'); // 'tarjetas' | 'efectivo'
+const [procesandoCarnet, setProcesandoCarnet] = useState(false);
   const [metodoSeleccionado, setMetodoSeleccionado] = useState('');
   const [error, setError] = useState('');
   const [errores, setErrores] = useState({});
@@ -126,12 +164,8 @@ const [carnetError, setCarnetError] = useState('');
     setCargando(true);
     setError('');
 
-    // Convertir archivo a base64
-    const carnetBase64 = await new Promise((resolve) => {
-      const reader = new FileReader();
-      reader.onloadend = () => resolve(reader.result);
-      reader.readAsDataURL(carnetFile);
-    });
+    // El carnet ya viene comprimido y en base64 desde el paso de subida
+    const carnetBase64 = carnetFile.dataUrl;
 
     const formDataToSend = new FormData();
     formDataToSend.append('nombre', formData.nombre);
@@ -150,11 +184,19 @@ const [carnetError, setCarnetError] = useState('');
     const res = await fetch('/api/comprar', {
       method: 'POST',
       body: formDataToSend
-    });
-    if (res.ok) router.push('/confirmacion');
-    else {
+    }).catch(() => null);
+
+    if (res && res.ok) {
+      router.push('/confirmacion');
+    } else if (res && res.status === 413) {
+      setError('La foto del carnet es demasiado pesada. Probá con una foto más chica o en formato PDF.');
+      setCargando(false);
+    } else if (res) {
       const data = await res.json().catch(() => ({}));
       setError(data.error || 'Error al procesar la inscripción.');
+      setCargando(false);
+    } else {
+      setError('No se pudo conectar con el servidor. Verificá tu conexión e intentá de nuevo.');
       setCargando(false);
     }
   };
@@ -229,37 +271,59 @@ const [carnetError, setCarnetError] = useState('');
               {/* Subida de carnet de aptitud física */}
               <div className="bg-blue-50 border border-blue-200 rounded-xl p-4">
                 <label className="block text-sm font-bold text-slate-700 mb-3">📋 Adjuntar carnet de aptitud física <span className="text-red-500">*</span></label>
-                <div className={`border-2 border-dashed rounded-xl p-6 text-center transition ${carnetFile ? 'border-sky-500 bg-sky-50' : 'border-slate-300 hover:border-sky-400'}`}>
+                <label className={`relative block border-2 border-dashed rounded-xl p-6 text-center transition cursor-pointer ${carnetFile ? 'border-sky-500 bg-sky-50' : 'border-slate-300 hover:border-sky-400'} ${procesandoCarnet ? 'opacity-60 pointer-events-none' : ''}`}>
                   <input
                     type="file"
                     accept="image/*,application/pdf"
-                    className="absolute w-full h-full opacity-0 cursor-pointer"
-                    onChange={(e) => {
+                    className="sr-only"
+                    disabled={procesandoCarnet}
+                    onChange={async (e) => {
                       const file = e.target.files[0];
-                      if (file) {
-                        if (file.size > 5 * 1024 * 1024) {
-                          setCarnetError('El archivo no puede superar 5MB');
-                          setCarnetFile(null);
-                          return;
-                        }
-                        if (!file.type.startsWith('image/') && file.type !== 'application/pdf') {
-                          setCarnetError('Solo se permiten imágenes (JPG, PNG) o PDF');
-                          setCarnetFile(null);
-                          return;
-                        }
-                        setCarnetError('');
-                        setCarnetFile(file);
+                      if (!file) return;
+                      // Las imágenes se comprimen en el navegador (pueden pesar más);
+                      // los PDF viajan sin comprimir, límite más chico para no superar el de Vercel
+                      const esPDF = file.type === 'application/pdf';
+                      const maxMB = esPDF ? 3 : 8;
+                      if (file.size > maxMB * 1024 * 1024) {
+                        setCarnetError(esPDF ? 'El PDF no puede superar 3MB' : 'La foto no puede superar 8MB');
+                        setCarnetFile(null);
+                        e.target.value = '';
+                        return;
+                      }
+                      if (!file.type.startsWith('image/') && file.type !== 'application/pdf') {
+                        setCarnetError('Solo se permiten imágenes (JPG, PNG) o PDF');
+                        setCarnetFile(null);
+                        e.target.value = '';
+                        return;
+                      }
+                      setCarnetError('');
+                      setProcesandoCarnet(true);
+                      try {
+                        const comprimido = await prepararCarnetBase64(file);
+                        // Guardamos el data URL comprimido (lo que viaja al servidor)
+                        setCarnetFile({ name: file.name, size: file.size, dataUrl: comprimido });
+                      } catch {
+                        setCarnetError('No se pudo leer el archivo. Probá con otra foto.');
+                        setCarnetFile(null);
+                      } finally {
+                        setProcesandoCarnet(false);
+                        e.target.value = '';
                       }
                     }}
                   />
-                  {carnetFile ? (
+                  {procesandoCarnet ? (
+                    <div className="py-2">
+                      <div className="animate-spin rounded-full h-10 w-10 border-b-2 border-sky-500 mx-auto mb-3"></div>
+                      <p className="text-slate-600 font-semibold">Procesando imagen...</p>
+                    </div>
+                  ) : carnetFile ? (
                     <div className="flex items-center justify-center gap-3">
-                      <svg className="w-12 h-12 text-sky-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <svg className="w-12 h-12 text-sky-500 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
                       </svg>
-                      <div className="text-left">
-                        <p className="font-semibold text-slate-800">{carnetFile.name}</p>
-                        <p className="text-xs text-slate-500">{(carnetFile.size / 1024).toFixed(1)} KB</p>
+                      <div className="text-left min-w-0">
+                        <p className="font-semibold text-slate-800 truncate">{carnetFile.name}</p>
+                        <p className="text-xs text-slate-500">{(carnetFile.size / 1024).toFixed(1)} KB · Tocá para cambiar</p>
                       </div>
                     </div>
                   ) : (
@@ -267,11 +331,11 @@ const [carnetError, setCarnetError] = useState('');
                       <svg className="w-12 h-12 mx-auto text-slate-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
                       </svg>
-                      <p className="mt-2 text-slate-600">Haz clic o arrastra tu archivo aquí</p>
-                      <p className="text-xs text-slate-400">JPG, PNG o PDF · Máx. 5MB</p>
+                      <p className="mt-2 text-slate-600 font-medium">Tocá para adjuntar tu carnet</p>
+                      <p className="text-xs text-slate-400">Foto (JPG, PNG) o PDF · Máx. 8MB foto / 3MB PDF</p>
                     </div>
                   )}
-                </div>
+                </label>
                 {carnetError && <p className="text-red-600 text-xs font-semibold mt-2">{carnetError}</p>}
                 {!carnetFile && !carnetError && <p className="text-red-600 text-xs font-semibold mt-2">Debes adjuntar tu carnet de aptitud física para continuar</p>}
               </div>
@@ -443,182 +507,160 @@ const [carnetError, setCarnetError] = useState('');
           </div>
         )}
 
-        {/* Paso 3: Selección de Pago con NUESTRA ESTÉTICA AZUL/SLATE + Menú desplegable y logos */}
+        {/* Paso 3: Selección de Pago — optimizado para móvil */}
         {step === 3 && (
-          <div className="grid lg:grid-cols-12 gap-8 items-start">
-            {/* Columna 1: Menús desplegables de métodos de pago */}
-            <div className="lg:col-span-7 space-y-4">
-              <h2 className="text-xl font-extrabold text-slate-900 mb-1">Selecciona la forma de pago</h2>
-              <p className="text-slate-500 text-sm mb-4">Elige la opción que prefieras para completar tu inscripción.</p>
+          <div className="max-w-xl mx-auto">
+            <h2 className="text-xl font-extrabold text-slate-900 mb-1">Seleccioná la forma de pago</h2>
+            <p className="text-slate-500 text-sm mb-4">Elegí una opción para completar tu inscripción.</p>
 
-              {/* Código de descuento */}
-              <div className="bg-white rounded-2xl shadow-card border border-slate-100 p-5">
-                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-2">
-                  ¿Tienes un código de invitación/descuento?
-                </label>
-                <div className="flex gap-3">
-                  <input
-                    type="text"
-                    placeholder="Ej: INVITADO50, ORGANIZADOR100"
-                    className="flex-1 border border-slate-300 p-3.5 rounded-xl outline-none focus:ring-2 focus:ring-sky-500 text-sm uppercase"
-                    value={formData.codigoDescuento}
-                    onChange={(e) => {
-                      setFormData({...formData, codigoDescuento: e.target.value.toUpperCase()});
-                      if (descuentoAplicado) setDescuentoAplicado(null);
-                    }}
-                  />
-                  <button
-                    type="button"
-                    onClick={aplicarDescuento}
-                    disabled={!formData.codigoDescuento.trim() || cargandoDescuento}
-                    className="px-4 py-3.5 bg-sky-500 text-white rounded-xl font-bold text-sm hover:bg-sky-400 disabled:bg-slate-300 disabled:cursor-not-allowed transition"
-                  >
-                    {cargandoDescuento ? '...' : 'Aplicar'}
-                  </button>
-                </div>
-                {descuentoAplicado && (
-                  <p className="mt-2 text-sm font-bold text-emerald-700 bg-emerald-50 px-3 py-2 rounded-lg border border-emerald-100">
-                    ✓ ¡Código aplicado! Descuento del {descuentoAplicado.porcentaje}% — Total: ${descuentoAplicado.totalFormateado}
-                  </p>
-                )}
-                {errorDescuento && (
-                  <p className="mt-2 text-sm font-semibold text-red-600">{errorDescuento}</p>
-                )}
-              </div>
+            {error && <p className="bg-red-50 text-red-600 text-xs font-semibold p-3 rounded-xl border border-red-100 mb-4">{error}</p>}
 
-              {/* Acordeón 1: Tarjetas */}
-              <div className="bg-white rounded-2xl shadow-card border border-slate-100 overflow-hidden">
+            {/* Código de descuento */}
+            <div className="bg-white rounded-2xl shadow-card border border-slate-100 p-5 mb-4">
+              <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-2">
+                ¿Tienes un código de invitación/descuento?
+              </label>
+              <div className="flex gap-3">
+                <input
+                  type="text"
+                  placeholder="Ej: INVITADO50, ORGANIZADOR100"
+                  className="flex-1 min-w-0 border border-slate-300 p-3.5 rounded-xl outline-none focus:ring-2 focus:ring-sky-500 text-sm uppercase"
+                  value={formData.codigoDescuento}
+                  onChange={(e) => {
+                    setFormData({...formData, codigoDescuento: e.target.value.toUpperCase()});
+                    if (descuentoAplicado) setDescuentoAplicado(null);
+                  }}
+                />
                 <button
                   type="button"
-                  onClick={() => setAcordeonPago(acordeonPago === 'tarjetas' ? '' : 'tarjetas')}
-                  className="w-full p-5 flex justify-between items-center text-left font-bold text-slate-800 hover:bg-slate-50"
+                  onClick={aplicarDescuento}
+                  disabled={!formData.codigoDescuento.trim() || cargandoDescuento}
+                  className="px-5 py-3.5 bg-sky-500 text-white rounded-xl font-bold text-sm hover:bg-sky-400 disabled:bg-slate-300 disabled:cursor-not-allowed transition shrink-0"
                 >
-                  <span className="flex items-center gap-3">
-                    <span className="w-8 h-8 rounded-lg bg-sky-100 text-sky-600 flex items-center justify-center text-sm">💳</span>
-                    <span>Tarjetas de débito, prepago y crédito</span>
-                  </span>
-                  <span className="text-lg font-bold text-sky-600">{acordeonPago === 'tarjetas' ? '▲' : '▼'}</span>
+                  {cargandoDescuento ? '...' : 'Aplicar'}
                 </button>
-
-                {acordeonPago === 'tarjetas' && (
-                  <div className="p-5 border-t border-slate-100 bg-slate-50/50 space-y-3">
-                    {/* Opción Tarjetas Locales con SVGs de logos */}
-                    <label className={`flex items-start gap-4 p-4 bg-white rounded-xl border cursor-pointer transition ${metodoSeleccionado === 'tarjetas_locales' ? 'border-sky-500 ring-2 ring-sky-200' : 'border-slate-200 hover:border-slate-300'}`}>
-                      <input
-                        type="radio"
-                        name="metodo"
-                        value="tarjetas_locales"
-                        checked={metodoSeleccionado === 'tarjetas_locales'}
-                        onChange={(e) => setMetodoSeleccionado(e.target.value)}
-                        className="w-5 h-5 mt-1 accent-sky-600 shrink-0"
-                      />
-                      <div className="flex-1">
-                        <p className="font-bold text-slate-800 text-sm mb-2">Tarjetas de crédito o débito</p>
-                        {/* Logos de marcas */}
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="h-6 px-2 bg-blue-900 text-white font-black text-[10px] rounded tracking-widest italic flex items-center">VISA</span>
-                          <span className="h-6 px-2 bg-red-600 text-white font-bold text-[10px] rounded flex items-center gap-0.5">
-                            <span className="w-2.5 h-2.5 rounded-full bg-orange-400 inline-block -mr-1 opacity-90"></span>
-                            <span className="w-2.5 h-2.5 rounded-full bg-red-500 inline-block opacity-90"></span>
-                            Mastercard
-                          </span>
-                          <span className="h-6 px-2 bg-sky-600 text-white font-extrabold text-[9px] rounded tracking-wider flex items-center">AMEX</span>
-                          <span className="h-6 px-2 bg-blue-800 text-white font-extrabold text-[10px] rounded italic flex items-center">OCA</span>
-                          <span className="h-6 px-2 bg-slate-700 text-white font-bold text-[9px] rounded flex items-center tracking-wide">Diners</span>
-                        </div>
-                      </div>
-                    </label>
-
-                    {/* Opción MercadoPago */}
-                    <label className={`flex items-start gap-4 p-4 bg-white rounded-xl border cursor-pointer transition ${metodoSeleccionado === 'mercadopago_tarjeta' ? 'border-sky-500 ring-2 ring-sky-200' : 'border-slate-200 hover:border-slate-300'}`}>
-                      <input
-                        type="radio"
-                        name="metodo"
-                        value="mercadopago_tarjeta"
-                        checked={metodoSeleccionado === 'mercadopago_tarjeta'}
-                        onChange={(e) => setMetodoSeleccionado(e.target.value)}
-                        className="w-5 h-5 mt-1 accent-sky-600 shrink-0"
-                      />
-                      <div>
-                        <p className="font-bold text-slate-800 text-sm mb-1 flex items-center gap-2">
-                          <span className="px-2 h-6 bg-sky-400 text-white font-black text-[10px] rounded flex items-center shadow-sm">MercadoPago</span>
-                          <span className="px-2 py-0.5 bg-sky-100 text-sky-700 text-[10px] font-extrabold rounded-full uppercase">Recomendado</span>
-                        </p>
-                        <p className="text-xs text-slate-500">Paga en cuotas con tu cuenta o tarjeta registrada en MercadoPago.</p>
-                      </div>
-                    </label>
-
-                    <p className="text-[11px] text-slate-400 italic">
-                      * MercadoPago: Para cuentas fuera de Uruguay deberás seleccionar la opción "Sin Cuenta".
-                    </p>
-                  </div>
-                )}
               </div>
-
-              {/* Acordeón 2: Efectivo */}
-              <div className="bg-white rounded-2xl shadow-card border border-slate-100 overflow-hidden">
-                <button
-                  type="button"
-                  onClick={() => setAcordeonPago(acordeonPago === 'efectivo' ? '' : 'efectivo')}
-                  className="w-full p-5 flex justify-between items-center text-left font-bold text-slate-800 hover:bg-slate-50"
-                >
-                  <span className="flex items-center gap-3">
-                    <span className="w-8 h-8 rounded-lg bg-emerald-100 text-emerald-600 flex items-center justify-center text-sm">💵</span>
-                    <span>Pago en efectivo (Redes de cobranza)</span>
-                  </span>
-                  <span className="text-lg font-bold text-sky-600">{acordeonPago === 'efectivo' ? '▲' : '▼'}</span>
-                </button>
-
-                {acordeonPago === 'efectivo' && (
-                  <div className="p-5 border-t border-slate-100 bg-slate-50/50 space-y-3">
-                    <label className={`flex items-center gap-4 p-4 bg-white rounded-xl border cursor-pointer transition ${metodoSeleccionado === 'abitab' ? 'border-sky-500 ring-2 ring-sky-200' : 'border-slate-200 hover:border-slate-300'}`}>
-                      <input
-                        type="radio"
-                        name="metodo"
-                        value="abitab"
-                        checked={metodoSeleccionado === 'abitab'}
-                        onChange={(e) => setMetodoSeleccionado(e.target.value)}
-                        className="w-5 h-5 accent-sky-600 shrink-0"
-                      />
-                      <div className="flex items-center gap-3">
-                        <span className="px-3 h-6 bg-red-600 text-white font-extrabold text-[11px] rounded-md shadow-sm flex items-center tracking-wide">Abitab</span>
-                        <span className="text-xs text-slate-600 font-medium">Pago en cualquier sucursal Abitab del país</span>
-                      </div>
-                    </label>
-
-                    <label className={`flex items-center gap-4 p-4 bg-white rounded-xl border cursor-pointer transition ${metodoSeleccionado === 'redpagos' ? 'border-sky-500 ring-2 ring-sky-200' : 'border-slate-200 hover:border-slate-300'}`}>
-                      <input
-                        type="radio"
-                        name="metodo"
-                        value="redpagos"
-                        checked={metodoSeleccionado === 'redpagos'}
-                        onChange={(e) => setMetodoSeleccionado(e.target.value)}
-                        className="w-5 h-5 accent-sky-600 shrink-0"
-                      />
-                      <div className="flex items-center gap-3">
-                        <span className="px-3 h-6 bg-blue-700 text-white font-extrabold text-[11px] rounded-md shadow-sm flex items-center tracking-wide">Redpagos</span>
-                        <span className="text-xs text-slate-600 font-medium">Pago en cualquier local Redpagos del país</span>
-                      </div>
-                    </label>
-                  </div>
-                )}
-              </div>
+              {descuentoAplicado && (
+                <p className="mt-2 text-sm font-bold text-emerald-700 bg-emerald-50 px-3 py-2 rounded-lg border border-emerald-100">
+                  ✓ ¡Código aplicado! Descuento del {descuentoAplicado.porcentaje}% — Total: ${descuentoAplicado.totalFormateado}
+                </p>
+              )}
+              {errorDescuento && (
+                <p className="mt-2 text-sm font-semibold text-red-600">{errorDescuento}</p>
+              )}
             </div>
 
-            {/* Columna 2: Resumen en nuestra estética azul marino */}
-            <div className="lg:col-span-5 bg-white rounded-2xl shadow-card border border-slate-100 p-6 sticky top-20">
-              <h3 className="text-lg font-extrabold text-slate-900 mb-4 pb-3 border-b border-slate-100">Resumen de la compra</h3>
+            {/* Métodos de pago — tarjetas grandes, directas, sin acordeones */}
+            <div className="space-y-3 mb-4">
+              <label className={`flex items-center gap-4 p-4 bg-white rounded-2xl shadow-card border-2 cursor-pointer transition ${metodoSeleccionado === 'tarjetas_locales' ? 'border-sky-500 ring-2 ring-sky-200' : 'border-slate-100 hover:border-slate-300'}`}>
+                <input
+                  type="radio"
+                  name="metodo"
+                  value="tarjetas_locales"
+                  checked={metodoSeleccionado === 'tarjetas_locales'}
+                  onChange={(e) => setMetodoSeleccionado(e.target.value)}
+                  className="w-5 h-5 accent-sky-600 shrink-0"
+                />
+                <span className="w-11 h-11 rounded-xl bg-sky-100 text-sky-600 flex items-center justify-center text-xl shrink-0">💳</span>
+                <span className="flex-1 min-w-0">
+                  <span className="block font-bold text-slate-800 text-sm">Tarjetas de crédito o débito</span>
+                  <span className="flex flex-wrap items-center gap-1.5 mt-1.5">
+                    <span className="h-5 px-1.5 bg-blue-900 text-white font-black text-[9px] rounded tracking-widest italic flex items-center">VISA</span>
+                    <span className="h-5 px-1.5 bg-red-600 text-white font-bold text-[9px] rounded flex items-center gap-0.5">
+                      <span className="w-2 h-2 rounded-full bg-orange-400 inline-block -mr-1 opacity-90"></span>
+                      <span className="w-2 h-2 rounded-full bg-red-500 inline-block opacity-90"></span>
+                      Mastercard
+                    </span>
+                    <span className="h-5 px-1.5 bg-sky-600 text-white font-extrabold text-[8px] rounded tracking-wider flex items-center">AMEX</span>
+                    <span className="h-5 px-1.5 bg-blue-800 text-white font-extrabold text-[9px] rounded italic flex items-center">OCA</span>
+                    <span className="h-5 px-1.5 bg-slate-700 text-white font-bold text-[8px] rounded flex items-center tracking-wide">Diners</span>
+                  </span>
+                </span>
+              </label>
 
-              <div className="bg-slate-50 rounded-xl p-4 mb-5 space-y-1 text-xs text-slate-600 border border-slate-100">
-                <p className="font-bold text-slate-800 text-sm">{formData.nombre || 'Nombre'}</p>
-                <p>CI: {formData.cedula}</p>
-                <p>Email: {formData.email}</p>
-                <p>Tel: {formData.codigoPais} {formData.telefono}</p>
-                <p>Soc. Médica: {formData.sociedadMedica || '-'}</p>
-                <p>Emergencia: {formData.contactoEmergencia || '-'} - {formData.codigoPaisEmergencia} {formData.contactoEmergenciaTelefono || '-'}</p>
+              <label className={`flex items-center gap-4 p-4 bg-white rounded-2xl shadow-card border-2 cursor-pointer transition ${metodoSeleccionado === 'mercadopago_tarjeta' ? 'border-sky-500 ring-2 ring-sky-200' : 'border-slate-100 hover:border-slate-300'}`}>
+                <input
+                  type="radio"
+                  name="metodo"
+                  value="mercadopago_tarjeta"
+                  checked={metodoSeleccionado === 'mercadopago_tarjeta'}
+                  onChange={(e) => setMetodoSeleccionado(e.target.value)}
+                  className="w-5 h-5 accent-sky-600 shrink-0"
+                />
+                <span className="w-11 h-11 rounded-xl bg-sky-100 flex items-center justify-center shrink-0">
+                  <span className="px-2 h-6 bg-sky-400 text-white font-black text-[10px] rounded flex items-center shadow-sm">MP</span>
+                </span>
+                <span className="flex-1 min-w-0">
+                  <span className="block font-bold text-slate-800 text-sm mb-0.5">
+                    MercadoPago
+                    <span className="ml-2 px-2 py-0.5 bg-sky-100 text-sky-700 text-[9px] font-extrabold rounded-full uppercase align-middle">Recomendado</span>
+                  </span>
+                  <span className="block text-xs text-slate-500">Pagá en cuotas con tu cuenta o tarjeta de MercadoPago.</span>
+                </span>
+              </label>
+
+              <label className={`flex items-center gap-4 p-4 bg-white rounded-2xl shadow-card border-2 cursor-pointer transition ${metodoSeleccionado === 'abitab' ? 'border-sky-500 ring-2 ring-sky-200' : 'border-slate-100 hover:border-slate-300'}`}>
+                <input
+                  type="radio"
+                  name="metodo"
+                  value="abitab"
+                  checked={metodoSeleccionado === 'abitab'}
+                  onChange={(e) => setMetodoSeleccionado(e.target.value)}
+                  className="w-5 h-5 accent-sky-600 shrink-0"
+                />
+                <span className="w-11 h-11 rounded-xl bg-emerald-100 text-emerald-600 flex items-center justify-center text-xl shrink-0">💵</span>
+                <span className="flex-1 min-w-0">
+                  <span className="block font-bold text-slate-800 text-sm">Abitab</span>
+                  <span className="block text-xs text-slate-500">Pago en efectivo en cualquier sucursal del país</span>
+                </span>
+              </label>
+
+              <label className={`flex items-center gap-4 p-4 bg-white rounded-2xl shadow-card border-2 cursor-pointer transition ${metodoSeleccionado === 'redpagos' ? 'border-sky-500 ring-2 ring-sky-200' : 'border-slate-100 hover:border-slate-300'}`}>
+                <input
+                  type="radio"
+                  name="metodo"
+                  value="redpagos"
+                  checked={metodoSeleccionado === 'redpagos'}
+                  onChange={(e) => setMetodoSeleccionado(e.target.value)}
+                  className="w-5 h-5 accent-sky-600 shrink-0"
+                />
+                <span className="w-11 h-11 rounded-xl bg-emerald-100 text-emerald-600 flex items-center justify-center text-xl shrink-0">💵</span>
+                <span className="flex-1 min-w-0">
+                  <span className="block font-bold text-slate-800 text-sm">Redpagos</span>
+                  <span className="block text-xs text-slate-500">Pago en efectivo en cualquier local del país</span>
+                </span>
+              </label>
+
+              <p className="text-[11px] text-slate-400 italic px-1">
+                * MercadoPago: si tu cuenta es de otro país, elegí la opción "Sin Cuenta" al pagar.
+              </p>
+            </div>
+
+            {/* Resumen compacto */}
+            <div className="bg-white rounded-2xl shadow-card border border-slate-100 p-5 mb-6">
+              <div className="flex justify-between items-center mb-3 pb-3 border-b border-slate-100">
+                <h3 className="text-sm font-extrabold text-slate-900">Resumen</h3>
+                <button type="button" onClick={() => setStep(2)} className="text-sky-600 hover:text-sky-700 text-xs font-bold">
+                  ✏️ Editar mis datos
+                </button>
               </div>
 
-              <div className="space-y-2.5 text-sm mb-6">
+              <div className="flex justify-between gap-4 text-xs text-slate-500 mb-4">
+                <div className="min-w-0">
+                  <p className="font-bold text-slate-800 text-sm truncate">{formData.nombre || 'Nombre'}</p>
+                  <p>CI: {formData.cedula}</p>
+                  <p className="truncate">{formData.email}</p>
+                  <p>{formData.codigoPais} {formData.telefono}</p>
+                  <p className="truncate">{formData.sociedadMedica || '-'}</p>
+                </div>
+                <div className="text-right shrink-0">
+                  <p>{formData.contactoEmergencia || '-'}</p>
+                  <p>{formData.codigoPaisEmergencia} {formData.contactoEmergenciaTelefono || '-'}</p>
+                  <p className="mt-1 text-[10px] text-slate-400 uppercase tracking-wide font-semibold">Emergencia</p>
+                </div>
+              </div>
+
+              <div className="space-y-2 text-sm">
                 <div className="flex justify-between text-slate-600">
                   <span>Inscripción (1 ticket)</span>
                   <span className="font-semibold text-slate-800">$ {fmt(PRECIO_BASE)}</span>
@@ -629,44 +671,37 @@ const [carnetError, setCarnetError] = useState('');
                     <span className="font-semibold">- $ {fmt(PRECIO_BASE - totalAPagar)}</span>
                   </div>
                 )}
-                <div className="flex justify-between text-slate-600">
-                  <span>Cargo de servicio</span>
-                  <span className="font-semibold text-emerald-600">$ 0</span>
-                </div>
-                <div className="flex justify-between text-slate-900 text-base font-extrabold pt-3 border-t border-slate-100">
+                <div className="flex justify-between text-slate-900 text-base font-extrabold pt-2.5 border-t border-slate-100">
                   <span>Total a pagar</span>
                   <span className={`text-xl ${descuentoAplicado ? 'text-emerald-600' : 'text-sky-600'}`}>$ {fmt(totalAPagar)}</span>
                 </div>
               </div>
 
-              <div className="space-y-4 mb-6">
-                <label className="flex items-start gap-3 cursor-pointer text-xs text-slate-600">
-                  <input
-                    type="checkbox"
-                    className="w-4 h-4 mt-0.5 accent-sky-600 shrink-0"
-                    checked={accepted.terminosPago}
-                    onChange={(e) => setAccepted({...accepted, terminosPago: e.target.checked})}
-                  />
-                  <span>
-                    Acepto los <strong className="text-sky-600">términos y condiciones</strong> del evento y la política de privacidad.
-                  </span>
-                </label>
+              <label className="flex items-start gap-3 cursor-pointer text-xs text-slate-600 mt-5">
+                <input
+                  type="checkbox"
+                  className="w-5 h-5 mt-0.5 accent-sky-600 shrink-0"
+                  checked={accepted.terminosPago}
+                  onChange={(e) => setAccepted({...accepted, terminosPago: e.target.checked})}
+                />
+                <span>
+                  Acepto los <strong className="text-sky-600">términos y condiciones</strong> del evento y la política de privacidad.
+                </span>
+              </label>
+            </div>
 
-                {error && <p className="bg-red-50 text-red-600 text-xs font-semibold p-3 rounded-xl border border-red-100">{error}</p>}
-              </div>
-
-              <div className="space-y-3">
-                <button
-                  onClick={handleComprar}
-                  disabled={cargando}
-                  className="w-full bg-sky-500 hover:bg-sky-400 text-white font-extrabold py-4 rounded-xl shadow-cta transition text-base disabled:bg-slate-300"
-                >
-                  {cargando ? 'Procesando...' : 'Confirmar inscripción'}
-                </button>
-                <button type="button" onClick={() => setStep(2)} className="w-full text-slate-500 hover:text-slate-700 text-xs font-semibold py-1">
-                  ← Modificar mis datos
-                </button>
-              </div>
+            {/* Botón de confirmación */}
+            <div className="pb-8">
+              <button
+                onClick={handleComprar}
+                disabled={cargando}
+                className="w-full bg-sky-500 hover:bg-sky-400 text-white font-extrabold py-4 rounded-xl shadow-cta transition text-base disabled:bg-slate-300"
+              >
+                {cargando ? 'Procesando...' : totalAPagar === 0 ? 'Confirmar inscripción (gratis)' : 'Confirmar inscripción'}
+              </button>
+              <p className="text-center text-xs text-slate-400 mt-3">
+                Al confirmar te enviamos el QR de ingreso por email.
+              </p>
             </div>
           </div>
         )}

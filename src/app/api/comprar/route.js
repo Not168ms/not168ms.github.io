@@ -87,7 +87,9 @@ export async function POST(request) {
       return NextResponse.json({ error: 'Cupo completo' }, { status: 400 });
     }
 
-    // 2. Crear registro (inicialmente PENDIENTE)
+    // 2. Crear registro. Si el cupón cubre el 100%, la inscripción es gratis:
+    // queda PAGADA directamente y se envía el email de confirmación.
+    const esGratis = descuentoAplicado && descuentoAplicado.porcentaje >= 100;
     const compra = await prisma.compra.create({
       data: {
         nombre,
@@ -100,8 +102,8 @@ export async function POST(request) {
         contactoEmergenciaTelefono,
         codigoPaisEmergencia,
         carnetFile,
-        estadoPago: 'PENDIENTE',
-        metodoPago: process.env.MERCADOPAGO_ENABLED === 'true' ? 'MERCADOPAGO' : 'MANUAL',
+        estadoPago: esGratis ? 'PAGADO' : 'PENDIENTE',
+        metodoPago: esGratis ? 'CORTESIA' : (process.env.MERCADOPAGO_ENABLED === 'true' ? 'MERCADOPAGO' : 'MANUAL'),
         codigoDescuentoUsado: descuentoAplicado ? descuentoAplicado.codigo : null
       }
     });
@@ -112,6 +114,14 @@ export async function POST(request) {
         where: { id: descuentoAplicado.id },
         data: { usos: { increment: 1 } }
       });
+    }
+
+    // Cupón 100%: enviar email de confirmación inmediatamente
+    if (esGratis) {
+      const evento = await prisma.evento.findFirst({ orderBy: { fecha: 'desc' } });
+      const emailEnviado = await enviarEmailConfirmacion(compra, evento);
+      console.log(`[Cupón 100%] Email de confirmación ${emailEnviado ? 'enviado' : 'FALLÓ'} a ${compra.email}`);
+      return NextResponse.json({ success: true, compraId: compra.id, metodo: 'CORTESIA', descuento: descuentoAplicado.porcentaje });
     }
 
     // 3. Si MercadoPago está desactivado, retornar éxito simulado y enviar mail
