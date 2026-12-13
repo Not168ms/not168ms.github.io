@@ -61,12 +61,12 @@ export default function AdminClient({ comprasIniciales, total, cupoMaximo, descu
         backCamera?.id || { facingMode: 'environment' },
         {
           fps: 10,
-          // Cuadrado real: 70% del lado más chico del video visible
+          // Marco cuadrado fijo independiente de la resolución del video
           qrbox: (viewfinderW, viewfinderH) => {
-            const side = Math.floor(Math.min(viewfinderW, viewfinderH) * 0.7);
+            const minDim = Math.min(viewfinderW, viewfinderH);
+            const side = Math.min(Math.floor(minDim * 0.7), 240);
             return { width: side, height: side };
-          },
-          aspectRatio: 1.0
+          }
         },
         onScanSuccess,
         onScanError
@@ -593,7 +593,7 @@ export default function AdminClient({ comprasIniciales, total, cupoMaximo, descu
 
                   {/* Área de la cámara */}
                   <div className="relative mb-4">
-                    <div id="reader" className="bg-slate-100 rounded-xl overflow-hidden" style={{ width: '100%', aspectRatio: '1 / 1' }}></div>
+                    <div id="reader" className="bg-slate-100 rounded-xl overflow-hidden [&_video]:w-full [&_video]:h-auto [&_video]:object-cover"></div>
                     {cameraError && (
                       <div className="absolute inset-0 bg-red-50 border border-red-200 rounded-xl flex items-center justify-center p-4 m-2">
                         <div className="text-center text-red-700">
